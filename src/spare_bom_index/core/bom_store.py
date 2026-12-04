@@ -208,6 +208,12 @@ class BomStore:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS generation_alias_closure (
+                    generation_id TEXT PRIMARY KEY,
+                    alias_map_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS substitution_edges (
                     generation_id TEXT NOT NULL,
                     source_drawing TEXT NOT NULL,
@@ -381,6 +387,22 @@ class BomStore:
                     """,
                     (alias_code, canonical_code, group_hash, generation_id, now),
                 )
+
+            # Persist the complete alias closure bound to this immutable generation.
+            # Read paths resolve aliases against the active generation's closure so a
+            # rollback invalidates aliases introduced by newer generations.
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO generation_alias_closure (
+                    generation_id, alias_map_json, updated_at
+                ) VALUES (?, ?, ?)
+                """,
+                (
+                    generation_id,
+                    json.dumps(dict(sorted(alias_map.items())), ensure_ascii=False, sort_keys=True),
+                    now,
+                ),
+            )
 
             updated = conn.execute(
                 """
@@ -682,6 +704,41 @@ class BomStore:
                 "SELECT alias_code, canonical_code FROM alias_equivalences ORDER BY alias_code ASC"
             ).fetchall()
             return {r["alias_code"]: r["canonical_code"] for r in rows}
+        finally:
+            conn.close()
+
+    def get_generation_alias_map(self, generation_id: str | None) -> dict[str, str] | None:
+        """Load the immutable alias closure bound to one generation.
+
+        Returns ``None`` when the generation has no closure row (legacy databases);
+        an empty dict is a valid closure for a generation without aliases and must
+        not be confused with a missing row.
+        """
+        if not generation_id:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT alias_map_json FROM generation_alias_closure WHERE generation_id = ?",
+                (generation_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {str(k): str(v) for k, v in json.loads(row["alias_map_json"]).items()}
+        finally:
+            conn.close()
+
+    def get_all_generation_alias_maps(self) -> dict[str, dict[str, str]]:
+        """Load every generation-bound alias closure keyed by generation id."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT generation_id, alias_map_json FROM generation_alias_closure"
+            ).fetchall()
+            return {
+                r["generation_id"]: {str(k): str(v) for k, v in json.loads(r["alias_map_json"]).items()}
+                for r in rows
+            }
         finally:
             conn.close()
 

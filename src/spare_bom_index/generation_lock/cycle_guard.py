@@ -3,13 +3,53 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from spare_bom_index.generation_lock.contracts import (
     CycleCheckResult,
     SubstitutionCycleError,
     SubstitutionEdge,
 )
+
+
+def normalize_edges_through_closure(
+    edges: Iterable[SubstitutionEdge],
+    alias_map: Mapping[str, str] | None = None,
+) -> list[SubstitutionEdge]:
+    """Fold edge endpoints onto generation alias-closure identities.
+
+    Parent-generation edges may still be keyed by the pre-promotion canonical code
+    while the new generation's high-priority prefix aliases re-elect a different
+    representative. Normalizing every merged endpoint through the persisted
+    ``alias -> canonical`` closure makes cross-generation cycles that only close
+    after alias normalization visible to the DFS. The pointer walk is guarded
+    against malformed closure cycles.
+    """
+    closure = {
+        str(key).strip().upper(): str(value).strip().upper()
+        for key, value in (alias_map or {}).items()
+        if str(key).strip()
+    }
+
+    def _resolve(code: str) -> str:
+        curr = str(code or "").strip().upper()
+        seen: set[str] = set()
+        while curr in closure and curr not in seen:
+            seen.add(curr)
+            nxt = closure[curr]
+            if not nxt or nxt == curr:
+                break
+            curr = nxt
+        return curr
+
+    normalized: list[SubstitutionEdge] = []
+    for edge in edges:
+        src = _resolve(edge.source_drawing)
+        dst = _resolve(edge.replacement_drawing)
+        normalized.append(
+            SubstitutionEdge(source_drawing=src, replacement_drawing=dst, reason=edge.reason)
+        )
+    return normalized
 
 
 def merge_substitution_edges(

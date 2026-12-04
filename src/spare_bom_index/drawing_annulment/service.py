@@ -5,6 +5,7 @@ from __future__ import annotations
 from spare_bom_index.bom_normalizer.service import BomNormalizerService
 from spare_bom_index.core.bom_store import BomStore
 from spare_bom_index.drawing_annulment.annulment_planner import (
+    _doc_identity_codes,
     compute_safe_rollback_plan,
     scan_affected_parts,
 )
@@ -30,6 +31,33 @@ class DrawingAnnulmentService:
         self.normalizer = normalizer or BomNormalizerService(store=store)
         self.generation_lock = generation_lock or GenerationLockService(store=store)
 
+    def _revoked_identity_by_generation(
+        self,
+        revoked_codes: set[str],
+    ) -> dict[str, set[str]]:
+        """Expand raw tombstone codes under every persisted generation alias closure."""
+        maps_by_gen = self.store.get_all_generation_alias_maps()
+        identity_by_gen: dict[str, set[str]] = {}
+        raw_upper = {str(code).strip().upper() for code in revoked_codes if str(code).strip()}
+        for generation_id, alias_map in maps_by_gen.items():
+            expanded = self.normalizer.expand_identity_codes(revoked_codes, alias_map)
+            identity_by_gen[generation_id] = set(expanded) | raw_upper
+        return identity_by_gen
+
+    def _build_rollback_plan(
+        self,
+        current_generation_id: str | None,
+        revoked_codes: set[str],
+    ) -> SafeRollbackPlan:
+        """Compute the safe rollback plan with per-generation alias-closed revocation sets."""
+        identity_by_gen = self._revoked_identity_by_generation(revoked_codes)
+        return compute_safe_rollback_plan(
+            self.store.list_generations(),
+            current_generation_id,
+            revoked_codes,
+            revoked_identity_by_generation=identity_by_gen,
+        )
+
     def apply_annulment_order(
         self,
         request: AnnulmentOrderRequest,
@@ -40,11 +68,13 @@ class DrawingAnnulmentService:
         if active_gen is None:
             raise ValueError("Cannot apply drawing annulment before any BOM generation is committed")
 
-        alias_map = self.store.get_alias_map()
+        # Resolve the directive against the active generation's own alias closure so a
+        # high-priority promotion is respected without touching historical generations.
+        alias_map = self.normalizer.generation_alias_map(active_gen.generation_id)
         canonical_revoked = tuple(
             sorted(
                 {
-                    self.normalizer.resolve_drawing_code(code, alias_map=alias_map)
+                    self.normalizer.resolve_through_closure(code, alias_map)
                     for code in request.revoked_drawings
                     if code and code.strip()
                 }
@@ -55,11 +85,18 @@ class DrawingAnnulmentService:
 
         existing_tombstones = {t.canonical_drawing for t in self.store.list_active_tombstones()}
         combined_revoked = existing_tombstones | set(canonical_revoked)
+        # Fold old tombstone anchors (possibly pre-promotion codes) through the active
+        # closure so the impact scan covers the whole promoted equivalence identity.
+        revoked_identity = self.normalizer.expand_identity_codes(combined_revoked, alias_map)
+        revoked_identity = frozenset(
+            revoked_identity
+            | {str(code).strip().upper() for code in combined_revoked if str(code).strip()}
+        )
 
         edges = self.store.list_substitution_edges(active_gen.generation_id)
         impacts, by_drawing, surviving_after = scan_affected_parts(
             active_gen.payload,
-            combined_revoked,
+            set(revoked_identity),
             edges,
         )
 
@@ -82,10 +119,12 @@ class DrawingAnnulmentService:
                 new_state.policy_digest,
             )
 
-        plan = compute_safe_rollback_plan(
-            self.store.list_generations(),
+        active_revoked_after_write = {
+            t.canonical_drawing for t in self.store.list_active_tombstones()
+        }
+        plan = self._build_rollback_plan(
             active_gen.generation_id,
-            combined_revoked,
+            active_revoked_after_write,
         )
 
         auto_rolled_to: str | None = None
@@ -128,11 +167,7 @@ class DrawingAnnulmentService:
         """Compute the safest rollback target generation given currently active tombstones."""
         state = self.store.get_lock_state()
         revoked = {t.canonical_drawing for t in self.store.list_active_tombstones()}
-        return compute_safe_rollback_plan(
-            self.store.list_generations(),
-            state.active_generation_id,
-            revoked,
-        )
+        return self._build_rollback_plan(state.active_generation_id, revoked)
 
     def execute_rollback(
         self,
@@ -156,10 +191,18 @@ class DrawingAnnulmentService:
         )
         target_gen = self.store.get_generation(chosen)
         active_revoked = {t.canonical_drawing for t in self.store.list_active_tombstones()}
+        # Count survivors under the TARGET generation's own alias closure: high-generation
+        # aliases must not extend revocation (or recall) into the rolled-back catalog.
+        target_closure = self.normalizer.generation_alias_map(chosen)
+        target_revoked_identity = self.normalizer.expand_identity_codes(active_revoked, target_closure)
+        target_revoked_identity = frozenset(
+            target_revoked_identity
+            | {str(code).strip().upper() for code in active_revoked if str(code).strip()}
+        )
         surviving = 0
         if target_gen is not None:
             for doc in target_gen.payload.get("documents", {}).values():
-                if str(doc.get("canonical_drawing_code", "")).upper() not in active_revoked:
+                if not (_doc_identity_codes(doc) & target_revoked_identity):
                     surviving += 1
 
         return RollbackExecutionReceipt(

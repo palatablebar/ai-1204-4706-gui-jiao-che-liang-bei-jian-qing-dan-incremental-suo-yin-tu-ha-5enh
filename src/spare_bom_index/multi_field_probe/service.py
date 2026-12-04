@@ -135,11 +135,25 @@ class MultiFieldProbeService:
             )
 
         snapshot = IndexSnapshotPayload.from_dict(gen_record.payload)
-        revoked_drawings = {t.canonical_drawing for t in self.store.list_active_tombstones()}
+        # Alias resolution is bound to the active generation: aliases introduced
+        # by newer (rolled-back) generations must not cross-talk into this search.
+        alias_map = self.normalizer.generation_alias_map(lock_state.active_generation_id)
+        tombstone_codes = [t.canonical_drawing for t in self.store.list_active_tombstones()]
+        # A tombstone written under an older canonical stays effective after a
+        # high-priority prefix promotion: expand its code through the active
+        # generation's precomputed closure to the whole equivalent identity set.
+        revoked_identity = self.normalizer.expand_identity_codes(tombstone_codes, alias_map)
+        revoked_identity = frozenset(
+            revoked_identity
+            | {str(code).strip().upper() for code in tombstone_codes if str(code).strip()}
+        )
+
         allowed_part_ids: set[str] = set()
         excluded_annulled = 0
         for pid, doc in snapshot.documents.items():
-            if doc.canonical_drawing_code in revoked_drawings:
+            doc_identity = {str(doc.canonical_drawing_code).strip().upper()}
+            doc_identity.update(str(alias).strip().upper() for alias in doc.vendor_aliases)
+            if doc_identity & revoked_identity:
                 excluded_annulled += 1
             else:
                 allowed_part_ids.add(pid)
@@ -171,10 +185,11 @@ class MultiFieldProbeService:
                 )
             return response
 
-        alias_map = self.store.get_alias_map()
         query_terms = [t.token for t in norm_res.tokens]
         if norm_res.drawing_core:
-            canon_query = self.normalizer.resolve_drawing_code(norm_res.drawing_core, alias_map=alias_map)
+            canon_query = self.normalizer.resolve_through_closure(
+                norm_res.drawing_core, alias_map
+            )
             if canon_query:
                 query_terms.append(canon_query.lower())
                 for seg in canon_query.lower().split("-"):

@@ -15,6 +15,7 @@ from spare_bom_index.generation_lock.contracts import (
 from spare_bom_index.generation_lock.cycle_guard import (
     inspect_substitution_graph,
     merge_substitution_edges,
+    normalize_edges_through_closure,
     resolve_substitution_chain,
 )
 from spare_bom_index.posting_builder.contracts import IndexSnapshotPayload
@@ -41,6 +42,7 @@ class GenerationLockService:
         self,
         delta_edges: Sequence[SubstitutionEdge],
         include_active_edges: bool = True,
+        alias_map: Mapping[str, str] | None = None,
     ) -> CycleCheckResult:
         """Validate substitution edges against the active generation graph for cycles."""
         base_edges: list[SubstitutionEdge] = []
@@ -50,6 +52,10 @@ class GenerationLockService:
                 raw_edges = self.store.list_substitution_edges(state.active_generation_id)
                 base_edges = [SubstitutionEdge.from_dict(e) for e in raw_edges]
         merged = merge_substitution_edges(base_edges, delta_edges)
+        if alias_map:
+            merged = merge_substitution_edges(
+                normalize_edges_through_closure(merged, alias_map), ()
+            )
         return inspect_substitution_graph(merged)
 
     def resolve_replacement_chain(self, drawing_code: str, generation_id: str | None = None) -> tuple[str, ...]:
@@ -85,7 +91,14 @@ class GenerationLockService:
             ]
 
         merged_edges = merge_substitution_edges(parent_edges, substitutions)
-        cycle_check = inspect_substitution_graph(merged_edges)
+        # Fold parent/delta endpoints through the new generation's alias closure so
+        # cross-generation cycles that only close after canonical promotion are
+        # detected before the generation is persisted. The normalized canonical
+        # edge set is what the immutable child generation stores (the parent's own
+        # edge rows remain untouched as historical snapshots).
+        closure_edges = normalize_edges_through_closure(merged_edges, alias_map)
+        canonical_edges = merge_substitution_edges(closure_edges, ())
+        cycle_check = inspect_substitution_graph(canonical_edges)
         if not cycle_check.acyclic:
             raise SubstitutionCycleError(cycle_check.cycle_paths)
 
@@ -102,7 +115,7 @@ class GenerationLockService:
             policy_digest=snapshot.policy_digest,
             doc_count=len(snapshot.documents),
             payload=snapshot.to_dict(),
-            substitutions=[e.to_dict() for e in merged_edges],
+            substitutions=[e.to_dict() for e in canonical_edges],
             alias_map=dict(alias_map or {}),
         )
         return GenerationCommitReceipt(
@@ -114,7 +127,7 @@ class GenerationLockService:
             index_digest=record.index_digest,
             active_digest=new_state.active_digest,
             doc_count=record.doc_count,
-            substitution_edge_count=len(merged_edges),
+            substitution_edge_count=len(canonical_edges),
             created_at=record.created_at,
         )
 

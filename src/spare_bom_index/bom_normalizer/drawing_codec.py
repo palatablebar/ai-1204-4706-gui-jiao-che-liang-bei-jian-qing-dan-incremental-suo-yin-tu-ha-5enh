@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from spare_bom_index.bom_normalizer.contracts import (
     AliasEquivalenceReport,
@@ -239,3 +239,116 @@ class AliasEquivalenceSolver:
             total_codes=len(alias_to_canonical),
             group_count=len(canonical_groups),
         )
+
+
+class AliasClosure:
+    """Generation-bound alias identity closure with O(n) grouping and seed expansion.
+
+    Each committed generation persists the order-invariant
+    ``alias_code -> canonical_code`` report produced by :class:`AliasEquivalenceSolver`;
+    every member of an equivalence class maps directly to the elected representative.
+    Sparse ``alias -> canonical`` pair maps (and legacy rows) are accepted as well.
+
+    The closure is precomputed once at commit time and persisted per generation, so
+    query-time callers only perform linear group expansion instead of recursively
+    unfolding alias chains (which would push search latency up). Tombstones and
+    parent-generation edges are never rewritten: a promotion only changes which
+    closure the active generation binds, and the old tombstone/edge codes are folded
+    onto their promoted identity through this closure.
+    """
+
+    def __init__(self, alias_map: Mapping[str, str] | None = None) -> None:
+        self._map: dict[str, str] = {}
+        self._parent: dict[str, str] = {}
+        if alias_map:
+            for raw_key, raw_value in alias_map.items():
+                key = self.normalize_code(raw_key)
+                value = self.normalize_code(raw_value)
+                if not key or not value:
+                    continue
+                self._map[key] = value
+                self._ensure(key)
+                self._ensure(value)
+                self._union(key, value)
+
+    @staticmethod
+    def normalize_code(raw_code: str | None) -> str:
+        """Upper-case a closure code without altering its ASCII structure."""
+        return str(raw_code or "").strip().upper()
+
+    def _ensure(self, code: str) -> str:
+        if code not in self._parent:
+            self._parent[code] = code
+        return code
+
+    def _find(self, code: str) -> str:
+        root = code
+        while self._parent.get(root, root) != root:
+            root = self._parent[root]
+        curr = code
+        while self._parent.get(curr, curr) != root:
+            nxt = self._parent[curr]
+            self._parent[curr] = root
+            curr = nxt
+        return root
+
+    def _union(self, left: str, right: str) -> None:
+        root_left = self._find(left)
+        root_right = self._find(right)
+        if root_left != root_right:
+            # Deterministic grouping only; the elected canonical stays in the
+            # persisted map and is returned by resolve() via pointer following.
+            self._parent[root_right] = root_left
+
+    def resolve(self, code: str | None) -> str:
+        """Resolve one code to its persisted canonical identity anchor.
+
+        Follows the ``alias -> canonical`` pointers (the report is a flat closure
+        with the elected representative mapping to itself) with a cycle guard.
+        """
+        norm = self.normalize_code(code)
+        if not norm:
+            return ""
+        curr = norm
+        seen: set[str] = set()
+        while curr in self._map and curr not in seen:
+            seen.add(curr)
+            nxt = self._map[curr]
+            if not nxt or nxt == curr:
+                break
+            curr = nxt
+        return curr
+
+    def identity_group(self, code: str | None) -> frozenset[str]:
+        """Return every code sharing the equivalence identity of ``code``."""
+        norm = self.normalize_code(code)
+        if not norm:
+            return frozenset()
+        root = self._find(norm) if norm in self._parent else norm
+        members = {member for member in self._parent if self._find(member) == root}
+        members.add(norm)
+        members.add(self.resolve(norm))
+        return frozenset(members)
+
+    def expand_codes(self, codes: Iterable[str | None]) -> frozenset[str]:
+        """Expand seed codes (tombstone canonicals / query codes) to all equivalents."""
+        expanded: set[str] = set()
+        for raw_code in codes:
+            norm = self.normalize_code(raw_code)
+            if not norm:
+                continue
+            expanded.add(norm)
+            expanded.update(self.identity_group(norm))
+        return frozenset(expanded)
+
+    def normalize_pair(self, source: str, replacement: str) -> tuple[str, str]:
+        """Normalize both endpoints of a substitution edge through the closure."""
+        return self.resolve(source), self.resolve(replacement)
+
+
+def expand_revoked_drawings(
+    revoked_codes: Iterable[str | None],
+    alias_map: Mapping[str, str] | None,
+) -> frozenset[str]:
+    """Expand annulment tombstone codes to the full alias identity set of a generation."""
+    return AliasClosure(alias_map).expand_codes(revoked_codes)

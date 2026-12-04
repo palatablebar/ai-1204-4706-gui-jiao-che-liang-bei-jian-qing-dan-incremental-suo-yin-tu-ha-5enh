@@ -8,6 +8,14 @@ from spare_bom_index.core.bom_store import GenerationRecord
 from spare_bom_index.drawing_annulment.contracts import AffectedPartImpact, SafeRollbackPlan
 
 
+def _doc_identity_codes(doc: Mapping[str, Any]) -> set[str]:
+    """Collect the canonical code and all vendor alias codes of one snapshot document."""
+    codes = {str(doc.get("canonical_drawing_code", "")).strip().upper()}
+    codes.update(str(alias).strip().upper() for alias in doc.get("vendor_aliases", []))
+    codes.discard("")
+    return codes
+
+
 def scan_affected_parts(
     generation_payload: Mapping[str, Any],
     revoked_drawings: Set[str],
@@ -24,6 +32,8 @@ def scan_affected_parts(
     for k in sub_map:
         sub_map[k].sort()
 
+    revoked_upper = {str(code).strip().upper() for code in revoked_drawings if str(code).strip()}
+
     def _find_viable_replacement(start: str) -> str | None:
         curr = start
         visited = {curr}
@@ -33,23 +43,23 @@ def scan_affected_parts(
             if nxt is None:
                 return None
             visited.add(nxt)
-            if nxt not in revoked_drawings:
+            if nxt not in revoked_upper:
                 return nxt
             curr = nxt
         return None
 
     impacts: list[AffectedPartImpact] = []
-    by_drawing: dict[str, list[str]] = {d: [] for d in sorted(revoked_drawings)}
+    by_drawing: dict[str, list[str]] = {d: [] for d in sorted(revoked_upper)}
     surviving = 0
 
     for part_id, doc in sorted(documents.items()):
         canon = str(doc.get("canonical_drawing_code", "")).strip().upper()
         aliases = {str(a).strip().upper() for a in doc.get("vendor_aliases", [])}
         matched_code = None
-        if canon in revoked_drawings:
+        if canon in revoked_upper:
             matched_code = canon
         else:
-            overlap = sorted(aliases & revoked_drawings)
+            overlap = sorted(aliases & revoked_upper)
             if overlap:
                 matched_code = overlap[0]
 
@@ -75,8 +85,24 @@ def compute_safe_rollback_plan(
     generations: Sequence[GenerationRecord],
     current_generation_id: str | None,
     all_revoked_drawings: Set[str],
+    revoked_identity_by_generation: Mapping[str, Set[str]] | None = None,
 ) -> SafeRollbackPlan:
-    """Rank historical generations to choose the cleanest rollback target with minimal revoked exposure."""
+    """Rank historical generations to choose the cleanest rollback target with minimal revoked exposure.
+
+    When ``revoked_identity_by_generation`` is supplied (generation id -> alias-closed
+    revoked code set), each candidate generation is evaluated under its own alias
+    closure so a canonical promotion cannot hide an annulled identity in older/newer
+    snapshots.
+    """
+    raw_revoked = {str(code).strip().upper() for code in all_revoked_drawings if str(code).strip()}
+
+    def _revoked_set_for(gen: GenerationRecord) -> set[str]:
+        if revoked_identity_by_generation is not None:
+            expanded = revoked_identity_by_generation.get(gen.generation_id)
+            if expanded is not None:
+                return {str(code).strip().upper() for code in expanded if str(code).strip()}
+        return set(raw_revoked)
+
     if not generations or not current_generation_id:
         return SafeRollbackPlan(
             current_generation_id=current_generation_id,
@@ -103,11 +129,11 @@ def compute_safe_rollback_plan(
 
     def _stats(gen: GenerationRecord) -> tuple[int, int]:
         docs = gen.payload.get("documents", {})
+        revoked_set = _revoked_set_for(gen)
         revoked_cnt = 0
         surviving_cnt = 0
         for doc in docs.values():
-            canon = str(doc.get("canonical_drawing_code", "")).strip().upper()
-            if canon in all_revoked_drawings:
+            if _doc_identity_codes(doc) & revoked_set:
                 revoked_cnt += 1
             else:
                 surviving_cnt += 1

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from spare_bom_index.bom_normalizer.contracts import (
     AliasEquivalenceReport,
@@ -11,8 +11,10 @@ from spare_bom_index.bom_normalizer.contracts import (
     RawBomPartInput,
 )
 from spare_bom_index.bom_normalizer.drawing_codec import (
+    AliasClosure,
     AliasEquivalenceSolver,
     canonicalize_code_token,
+    expand_revoked_drawings,
     map_normalized_span_to_raw,
     normalize_with_offsets,
 )
@@ -70,6 +72,49 @@ class BomNormalizerService:
             if code in persisted:
                 return persisted[code]
         return code
+
+    def generation_alias_map(self, generation_id: str | None) -> dict[str, str]:
+        """Return the alias closure bound to one generation.
+
+        The per-generation closure is the immutable alias view under which that
+        generation's index snapshot was built. Falling back to the global alias
+        table only happens for legacy databases that predate per-generation
+        closure persistence. Rolling the active pointer back therefore makes
+        aliases introduced by newer generations immediately invisible.
+        """
+        if self.store is not None and generation_id:
+            bound = self.store.get_generation_alias_map(generation_id)
+            if bound is not None:
+                return bound
+            return self.store.get_alias_map()
+        return {}
+
+    def build_alias_closure(self, alias_map: Mapping[str, str] | None) -> AliasClosure:
+        """Build a deterministic identity closure over a persisted alias map."""
+        return AliasClosure(alias_map)
+
+    def resolve_through_closure(self, raw_code: str, alias_map: Mapping[str, str] | None) -> str:
+        """Canonicalize a code and resolve it strictly inside one generation closure.
+
+        Unlike :meth:`resolve_drawing_code`, this never falls back to the global
+        cumulative alias table: a code absent from the generation's frozen closure
+        resolves to itself, which is what enforces high-generation alias invalidation
+        after rollback.
+        """
+        code = canonicalize_code_token(raw_code)
+        if not code:
+            return ""
+        if not alias_map:
+            return code
+        return AliasClosure(alias_map).resolve(code) or code
+
+    def expand_identity_codes(
+        self,
+        codes: Iterable[str | None],
+        alias_map: Mapping[str, str] | None,
+    ) -> frozenset[str]:
+        """Expand tombstone/query codes to every equivalent code in a generation closure."""
+        return expand_revoked_drawings(codes, alias_map)
 
     def normalize_parts(
         self,

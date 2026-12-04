@@ -21,8 +21,9 @@ bom_normalizer (M1)
 |---|---|---|---|
 | `lock_state` | `scope` (`active_bom`) | `active_generation_id`, `lock_version`, `active_digest`, `policy_digest` | 乐观锁原子 CAS 锚点，驱动检索缓存失效判断 |
 | `generations` | `generation_id` | `parent_generation_id`, `changeset_id`, `lock_version`, `index_digest`, `status`, `payload_json` | 不可变分代混合索引快照，支持秒级回滚 |
-| `alias_equivalences` | `alias_code` | `canonical_code`, `group_hash`, `updated_generation_id` | 多厂商旧图号到标准图号的确定性等价映射 |
-| `substitution_edges` | `(generation_id, source_drawing, replacement_drawing)` | `reason` | 分代替代有向图边集，防环检测与可用替代追踪 |
+| `alias_equivalences` | `alias_code` | `canonical_code`, `group_hash`, `updated_generation_id` | 多厂商旧图号到标准图号的确定性等价映射（写入期累计视图，供后续分代归并） |
+| `generation_alias_closure` | `generation_id` | `alias_map_json`, `updated_at` | 每个不可变分代提交时冻结的完整别名闭包（`alias -> 当选规范图号`），检索/废止/环检按激活世代绑定读取；回滚后高代别名立即失效 |
+| `substitution_edges` | `(generation_id, source_drawing, replacement_drawing)` | `reason` | 分代替代有向图边集（提交时已按当代表名闭包归一化），防环检测与可用替代追踪 |
 | `annulment_tombstones` | `tombstone_id` | `order_id`, `canonical_drawing`, `affected_part_ids_json`, `effective_generation_id`, `active` | 持久废止墓碑，检索时强制过滤已废止图号 |
 | `retrieval_cache` | `query_fingerprint` | `generation_id`, `active_digest`, `policy_digest`, `response_json`, `hit_count` | 绑定世代与生效摘要的检索缓存，不匹配即拒绝重算 |
 | `depot_manifests` | `manifest_id` | `event_type`, `generation_id`, `lock_version`, `prev_proof_hash`, `proof_hash`, `summary_json` | 从 `GENESIS` 起的 SHA-256 哈希链车辆段台账 |
@@ -43,6 +44,15 @@ active_digest = SHA256({
 当 `drawing_annulment` 写入墓碑或 `generation_lock` 切换世代后，`lock_state.active_digest` 立即变化：
 - `multi_field_probe.search()` 在命中 `retrieval_cache` 前严格校验 `(generation_id, active_digest, policy_digest)` 三元组；任一不等即标记 `stale_cache_rejected=True` 并基于当前活跃墓碑重算。
 - `drift_verifier.audit_cache()` 可离线巡检并清理仍携带陈旧世代或已废止图号的缓存行。
+
+### 3.1 高优前缀别名升格与世代绑定闭包规则（TRAP-58）
+
+新分代引入更高优先级前缀（策略 `canonical_prefix_priority`：`CRH > FXD > CR400 > BJC > TB`）的别名后，并查集当选代表元升格为新高优图号。系统采用「提交期冻结闭包 + 读取期身份展开」而非全表写入迁移或查询期递归展开：
+
+1. **闭包随分代冻结**：每次提交把当次 `AliasEquivalenceReport.alias_to_canonical` 完整扁平闭包写入 `generation_alias_closure`（与 `generations` 同一事务）；`alias_equivalences` 仍保留累计写入视图供后续分代归并。
+2. **墓碑按身份联动而非改写**：检索与废止影响扫描以激活世代闭包把每条活跃墓碑的 `canonical_drawing` 展开为等价身份集合（含文档 `canonical_drawing_code` 与 `vendor_aliases`）。先废止旧规范图号、后经新分代升格时，原废止备件在新高优图号与旧图号查询下均不可召回；墓碑行本身不被重写，改动面仅限新增闭包表。
+3. **跨代环按闭包归一**：`GenerationLockService.commit_generation()` 合并父代边与增量边后，先用新分代闭包归一化全部端点再做三色 DFS；仅在别名归一后闭合的跨代环同样抛出 `SubstitutionCycleError`（HTTP `422`，返回归一化环路径），且拒绝发生在持久化之前，激活指针与锁版本不变。通过校验的归一化边集作为该子分代的完整边快照落库，父代边历史行保持不变。
+4. **回滚即别名失效**：所有读取路径（检索、废止解析、回滚存活统计、安全回滚规划）按**目标/激活世代**读取 `generation_alias_closure`；回滚到旧分代后，高代引入的别名不在旧闭包中，不得改写旧查询的规范图号、`drawing_prefix` 属性特征或召回结果。
 
 ## 4. HTTP 诊断 API 契约 (`src/spare_bom_index/server.py`)
 
